@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Only used on Android 8-9, where results live in the app's own Movies folder. -->
+    <external-files-path name="movies" path="Movies/VideoCompressor/" />
+</paths>

@@ -1,0 +1,177 @@
+name: Build, test and release
+
+on:
+  push:
+    branches: [claude-android-app]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "28.2.13676358"
+  BUILD_TOOLS: "36.0.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      signed: ${{ steps.keys.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;${{ env.BUILD_TOOLS }} ndk;${{ env.NDK_VERSION }}"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.14.3" }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: rust }
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      # Uses your release key from the repo secrets when present, otherwise a per-build generated key.
+      - name: Prepare signing key
+        id: keys
+        env:
+          KS_B64: ${{ secrets.VC_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.VC_KS_PASS }}
+          KEY_ALIAS: ${{ secrets.VC_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.VC_KEY_PASS }}
+        run: |
+          mkdir -p keystore
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            echo "$KS_B64" | base64 -d > keystore/release.jks
+            echo "VC_KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+            echo "VC_KEY_ALIAS=${KEY_ALIAS:-videocompressor}" >> "$GITHUB_ENV"
+            echo "VC_KEY_PASS=${KEY_PASS:-$KS_PASS}" >> "$GITHUB_ENV"
+            echo "signed=release" >> "$GITHUB_OUTPUT"
+          else
+            # No secrets (e.g. a public practice repo): make a fresh key for this build. The APK
+            # installs fine, but every build has a different signature, so updating an installed
+            # copy needs an uninstall first. Add the secrets (see README) for a stable key.
+            echo "::warning::No signing secrets: using a key generated for this build only."
+            P="$(openssl rand -hex 12)"
+            keytool -genkeypair -keystore keystore/release.jks -storetype PKCS12 -alias videocompressor \
+              -keyalg RSA -keysize 4096 -validity 10000 -storepass "$P" -keypass "$P" -dname "CN=Video Compressor CI" >/dev/null 2>&1
+            echo "VC_KS_PASS=$P" >> "$GITHUB_ENV"
+            echo "signed=generated" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build (Rust, Gradle, zipalign, apksigner, verify)
+        run: ./build.sh
+
+      - name: Show verification output
+        run: cat dist/verify.txt && head -20 dist/badging.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoCompressor-apk
+          path: dist/VideoCompressor.apk
+          if-no-files-found: error
+
+  emulator-test:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with: { name: VideoCompressor-apk, path: dist }
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;${{ env.BUILD_TOOLS }} ndk;${{ env.NDK_VERSION }}"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.14.3" }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: x86_64-linux-android }
+
+      - run: cargo install cargo-ndk --locked
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+
+      - name: Make a sample video (ffmpeg testsrc, 1080p30, 20 s, with audio)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          mkdir -p android/app/src/androidTest/assets
+          ffmpeg -loglevel error -f lavfi -i "testsrc2=size=1920x1080:rate=30:duration=20" \
+            -f lavfi -i "sine=frequency=440:duration=20" -c:v libx264 -b:v 14M -pix_fmt yuv420p \
+            -c:a aac -b:a 128k -shortest android/app/src/androidTest/assets/sample.mp4
+          cp android/app/src/androidTest/assets/sample.mp4 /tmp/sample.mp4
+          ls -l /tmp/sample.mp4
+
+      - name: Build x86_64 native library for the instrumented test
+        working-directory: rust
+        run: cargo ndk --platform 26 -t x86_64 -o ../android/app/src/main/jniLibs build --release
+
+      - name: Run on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          script: |
+            adb install -r dist/VideoCompressor.apk
+            adb shell am start -n com.videocompressor.app/.MainActivity
+            sleep 8
+            adb shell pidof com.videocompressor.app || (adb logcat -d | tail -80; exit 1)
+            adb exec-out screencap -p > launch.png
+            adb shell am force-stop com.videocompressor.app
+            adb uninstall com.videocompressor.app
+            cd android && gradle --no-daemon --console=plain :app:connectedDebugAndroidTest
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-results
+          path: |
+            launch.png
+            android/app/build/reports/androidTests/**
+          if-no-files-found: ignore
+
+  release:
+    # Tags -> release named after the tag. Pushes to the branch -> a pre-release "build-N".
+    # Not gated on the emulator test, which is informational.
+    if: github.event_name == 'push'
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: VideoCompressor-apk, path: release }
+
+      - name: Only the final signed APK goes into the release
+        run: |
+          ls -l release
+          test "$(ls release | wc -l)" -eq 1
+          test -f release/VideoCompressor.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('Video Compressor build {0}', github.run_number) }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          target_commitish: ${{ github.sha }}
+          files: release/VideoCompressor.apk
+          generate_release_notes: true
