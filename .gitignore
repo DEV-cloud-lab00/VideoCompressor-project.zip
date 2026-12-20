@@ -1,0 +1,18 @@
+# Secrets: NEVER commit these
+keystore/
+*.jks
+*.keystore
+keystore.properties
+local.properties
+
+# Build output
+dist/
+rust/target/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/app/src/androidTest/assets/
+.idea/
+*.iml
+.DS_Store
