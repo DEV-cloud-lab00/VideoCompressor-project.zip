@@ -1,6 +1,7 @@
 package com.videocompressor.app
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -37,7 +38,7 @@ private class OpenVideoDocument : ActivityResultContract<Unit, Uri?>() {
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
 
     override fun parseResult(resultCode: Int, intent: Intent?): Uri? =
-        if (resultCode == RESULT_OK) intent?.data else null
+        if (resultCode == Activity.RESULT_OK) intent?.data else null
 }
 
 class MainActivity : ComponentActivity() {
